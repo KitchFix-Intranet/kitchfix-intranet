@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════════════════
-// /api/cron/cron-health - active watchdog over the four surviving crons.
+// /api/cron/cron-health - active watchdog over the three surviving crons.
 // ═══════════════════════════════════════════════════════════════════════════
 //
 // Reads `cron_runs` (populated by startCronRun / finishCronRun in each
@@ -9,7 +9,12 @@
 //
 // Register in vercel.json: `*/15 * * * *`. Fast enough that a dead
 // 5-minute scanner surfaces within ~45 min; cheap because each run is
-// four indexed reads and usually no Slack post.
+// three indexed reads and usually no Slack post. The 15-minute cadence
+// is kept as-is for extract-line-items's return (paused 2026-11-30);
+// the three remaining jobs run weekly / monthly / every few days and
+// could technically tolerate a slower watchdog, but holding the
+// cadence steady means restoring the reader is a one-entry change
+// in each list rather than a tuning pass here as well.
 //
 // ─── Health decision per job (ordered) ───────────────────────────────────
 //
@@ -44,7 +49,7 @@
 //
 // ─── Weekly all-clear ────────────────────────────────────────────────────
 //
-// When all four jobs are healthy AND no all-clear has been posted in
+// When all three jobs are healthy AND no all-clear has been posted in
 // the last 6 days (tracked in the watchdog's own summary via
 // `summary.lastAllClearAt`), post one positive line.
 //
@@ -82,14 +87,15 @@ export const maxDuration = 60;
 // Do NOT "simplify" the two paths back together - the window scan is
 // pointless for the rare jobs and the newest-row model is dangerous for
 // the frequent one.
+//
+// Paused 2026-11-30 (Kevin's ruling: 2026's invoice line data is
+// archived as it stands; the V2 reader takes over in 2027). The
+// extract-line-items entry is removed from MONITORED and from
+// vercel.json. The window-model helpers (decideHealthWindow,
+// windowRunsFor) and the comment above are kept exactly as they are
+// so a later restore is one entry back in each list - no rediscovery
+// of the two-blind-spots reasoning.
 const MONITORED = [
-  {
-    name:          "extract-line-items",
-    model:         "window",
-    maxSilenceMs:  30 * 60 * 1000,              // 30 min
-    staleRunMs:    Math.max(15 * 60 * 1000, 2 * 300 * 1000), // 2x maxDuration(300s)
-    windowMs:      2 * 60 * 60 * 1000,          // scan last 2 hours of rows
-  },
   {
     name:          "sc-chase",
     model:         "newest",
@@ -398,7 +404,7 @@ export async function GET(request) {
     const anyUnhealthy = perJob.some((p) => !p.verdict.healthy);
     const allHealthy   = !anyUnhealthy;
 
-    // All-clear bookkeeping: only when all four are healthy AND
+    // All-clear bookkeeping: only when all three are healthy AND
     // ALL_CLEAR_EVERY_MS has elapsed since the last all-clear post.
     const lastAllClearMs = prior.lastAllClearAt ? new Date(prior.lastAllClearAt).getTime() : null;
     const dueForAllClear =
