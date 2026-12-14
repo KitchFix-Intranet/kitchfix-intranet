@@ -38,6 +38,13 @@
 //   node scripts/load_inventory_adjustments.mjs [path]
 //     [path] defaults to /Users/kevinfietek/Downloads/Period Inventory.xlsx
 //   --dry-run     parse + report without writing to Postgres
+//   --periods N        only sheet P{N} 2026 (e.g. --periods 12)
+//   --periods N-M      only sheets P{N} 2026 .. P{M} 2026
+//                      With no flag the loader processes every P{n} 2026
+//                      sheet the workbook carries (the historical behaviour).
+//                      Required when a later period must be re-loaded
+//                      without touching an earlier period whose DB state
+//                      diverges from the workbook (R-114 P9 case).
 //
 // ENV
 //   SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY (required unless --dry-run)
@@ -52,6 +59,30 @@ const DRY_RUN = process.argv.includes("--dry-run");
 const FISCAL_YEAR = 2026;
 const SIGN_ASSERT_TOLERANCE = 0.02;  // pennies; xlsx rounding
 const SOURCE_LABEL_ROOT = "Period_Inventory.xlsx";
+
+// --periods N or --periods N-M (inclusive). Absent -> all periods.
+function parsePeriodsArg() {
+  const i = process.argv.indexOf("--periods");
+  if (i === -1) return null;
+  const raw = process.argv[i + 1];
+  if (!raw) {
+    console.error("[fatal] --periods requires N or N-M");
+    process.exit(1);
+  }
+  const m = raw.match(/^(\d+)(?:-(\d+))?$/);
+  if (!m) {
+    console.error(`[fatal] --periods ${raw}: expected N or N-M (e.g. 12 or 3-8)`);
+    process.exit(1);
+  }
+  const lo = Number(m[1]);
+  const hi = m[2] == null ? lo : Number(m[2]);
+  if (lo < 1 || hi < lo) {
+    console.error(`[fatal] --periods ${raw}: invalid range`);
+    process.exit(1);
+  }
+  return { lo, hi };
+}
+const PERIODS_FILTER = parsePeriodsArg();
 
 // ─── label -> account mapping ────────────────────────────────────────
 //
@@ -94,7 +125,14 @@ function readNumber(cell) {
   if (typeof v === "object") {
     if (typeof v.result === "number") return v.result;
     if (v.result != null && !Number.isNaN(Number(v.result))) return Number(v.result);
-    // shared-formula continuation: computed from D + F fallback
+    // Shared-formula continuation: ExcelJS serialises cell.value as
+    // {sharedFormula: "..."} with no embedded result, but still
+    // exposes the cached numeric result on cell.result at the Cell
+    // level. Read it there. A genuinely uncached continuation (cell
+    // omitted by Excel) still returns null and the loader's
+    // sign-identity check still aborts - Kevin's "do not accept a
+    // sheet-format change quietly" rule stands.
+    if (typeof cell.result === "number") return cell.result;
     return null;
   }
   const n = Number(v);
@@ -125,7 +163,7 @@ async function main() {
   const unresolvedLabels = [];
   const signViolations = [];
 
-  const sheetsInScope = wb.worksheets
+  let sheetsInScope = wb.worksheets
     .map(w => w.name)
     .filter(n => /^P(\d+)\s+2026$/i.test(n));
   sheetsInScope.sort((a, b) => {
@@ -133,6 +171,16 @@ async function main() {
     const nb = Number(b.match(/^P(\d+)/i)[1]);
     return na - nb;
   });
+  if (PERIODS_FILTER) {
+    sheetsInScope = sheetsInScope.filter(n => {
+      const p = Number(n.match(/^P(\d+)/i)[1]);
+      return p >= PERIODS_FILTER.lo && p <= PERIODS_FILTER.hi;
+    });
+    if (sheetsInScope.length === 0) {
+      console.error(`[fatal] --periods ${PERIODS_FILTER.lo}${PERIODS_FILTER.hi === PERIODS_FILTER.lo ? "" : `-${PERIODS_FILTER.hi}`}: no matching P{n} 2026 sheets in workbook`);
+      process.exit(1);
+    }
+  }
 
   console.log(`# load_inventory_adjustments - ${new Date().toISOString()}`);
   console.log(`# file: ${FILE_PATH}`);
